@@ -443,7 +443,13 @@ class PhpDumper extends Dumper
         foreach ($edges as $edge) {
             $node = $edge->getDestNode();
             $id = $node->getId();
-            if (($sourceId === $id && !$edge->isLazy()) || !$node->getValue() instanceof Definition || $edge->isWeak()) {
+
+            // A direct self-reference is dumped as the local $instance, unless it comes from
+            // an expression: that compiles to a container lookup, which re-enters the factory
+            // unless the service is shared before its setup runs.
+            $selfReferenceIsInlined = !$edge->isFromExpression() || $edge->isReferencedByConstructor();
+
+            if (($sourceId === $id && !$edge->isLazy() && $selfReferenceIsInlined) || !$node->getValue() instanceof Definition || $edge->isWeak()) {
                 continue;
             }
 
@@ -457,7 +463,7 @@ class PhpDumper extends Dumper
                         $pathInLoop[1][$k] = $pathByConstructor;
                         $loops[$k][] = &$pathInLoop;
                         $loopByConstructor = $loopByConstructor && $pathByConstructor;
-                    } elseif ($k === $id) {
+                    } elseif ((string) $k === $id) {
                         $loop = [];
                     }
                 }
@@ -476,7 +482,7 @@ class PhpDumper extends Dumper
                     foreach ($loopPath as $k => $pathByConstructor) {
                         if (null !== $fillPath) {
                             $fillPath[$k] = $pathByConstructor;
-                        } elseif ($k === $id) {
+                        } elseif ((string) $k === $id) {
                             $fillPath = $path;
                             $fillPath[$k] = $pathByConstructor;
                         }
@@ -489,7 +495,7 @@ class PhpDumper extends Dumper
                         if (null !== $loop) {
                             $loop[] = $k;
                             $loopByConstructor = $loopByConstructor && $pathByConstructor;
-                        } elseif ($k === $first) {
+                        } elseif ((string) $k === $first) {
                             $loop = [];
                         }
                     }
@@ -786,7 +792,7 @@ class PhpDumper extends Dumper
 
             if ($call[2] ?? false) {
                 if (null !== $sharedNonLazyId && $lastWitherIndex === $k && 'instance' === $variableName) {
-                    $witherAssignation = \sprintf('$container->%s[\'%s\'] = ', $definition->isPublic() ? 'services' : 'privates', $sharedNonLazyId);
+                    $witherAssignation = \sprintf('$container->%s[%s] = ', $definition->isPublic() ? 'services' : 'privates', $this->doExport($sharedNonLazyId));
                     $this->sharesBeforeSetup = true;
                 }
                 $witherAssignation .= \sprintf('$%s = ', $variableName);
@@ -890,7 +896,7 @@ class PhpDumper extends Dumper
                  *
                  * $return
             EOF;
-        $code = str_replace('*/', ' ', $code).<<<EOF
+        $code = str_replace('*/', '*\/', $code).<<<EOF
 
                  */
                 protected static function {$methodName}(\$container$lazyInitialization)
@@ -1072,7 +1078,7 @@ class PhpDumper extends Dumper
             return $code;
         }
 
-        $arguments = [$inlineDef->getArguments(), $inlineDef->getFactory()];
+        $arguments = [$this->isLazyClosureOfService($inlineDef) ? [] : $inlineDef->getArguments(), $inlineDef->getFactory()];
 
         $code .= $this->addInlineVariables($id, $definition, $arguments, $forConstructor);
 
@@ -1193,6 +1199,8 @@ class PhpDumper extends Dumper
 
                 if ($callable instanceof Reference || $callable instanceof Definition) {
                     $callable = [$callable, '__invoke'];
+                } elseif (\is_string($callable) && str_contains($callable, '::')) {
+                    $callable = explode('::', $callable, 2);
                 }
             }
 
@@ -1543,12 +1551,14 @@ class PhpDumper extends Dumper
             $packageExported = $this->export($deprecation['package']);
             $versionExported = $this->export($deprecation['version']);
             $messageExported = $this->export($deprecation['message']);
+            $aliasComment = str_replace('*/', '*\/', $alias);
+            $idComment = str_replace('*/', '*\/', $id);
             $code .= <<<EOF
 
                     /*{$this->docStar}
-                     * Gets the $public '$alias' alias.
+                     * Gets the $public '$aliasComment' alias.
                      *
-                     * @return object The "$id" service.
+                     * @return object The "$idComment" service.
                      */
                     protected static function {$methodNameAlias}(\$container)
                     {
@@ -1854,7 +1864,7 @@ class PhpDumper extends Dumper
                 $definitions[$argument] = 1 + $definitions[$argument];
             } else {
                 $definitions[$argument] = 1;
-                $arguments = [$argument->getArguments(), $argument->getFactory()];
+                $arguments = [$this->isLazyClosureOfService($argument) ? [] : $argument->getArguments(), $argument->getFactory()];
                 $this->getDefinitionsFromArguments($arguments, $definitions, $calls, null === $byConstructor || $byConstructor);
                 $arguments = [$argument->getProperties(), $argument->getMethodCalls(), $argument->getConfigurator()];
                 $this->getDefinitionsFromArguments($arguments, $definitions, $calls, null !== $byConstructor && $byConstructor);
@@ -1862,6 +1872,20 @@ class PhpDumper extends Dumper
         }
 
         return $definitions;
+    }
+
+    /**
+     * Checks if the definition is a closure that gets its service only when it is called.
+     */
+    private function isLazyClosureOfService(Definition $definition): bool
+    {
+        if (['Closure', 'fromCallable'] !== $definition->getFactory() || ('Closure' === ($definition->getClass() ?: 'Closure') && !$definition->isLazy())) {
+            return false;
+        }
+
+        $callable = $definition->getArguments()[0] ?? null;
+
+        return $callable instanceof Reference || (\is_array($callable) && ($callable[0] ?? null) instanceof Reference);
     }
 
     /**
@@ -2008,8 +2032,8 @@ class PhpDumper extends Dumper
             return $this->getExpressionLanguage()->compile((string) $value, ['container' => 'container']);
         } elseif ($value instanceof Parameter) {
             return $this->dumpParameter($value);
-        } elseif (true === $interpolate && \is_string($value)) {
-            if (preg_match('/^%([^%]+)%$/', $value, $match)) {
+        } elseif ($interpolate && \is_string($value)) {
+            if (preg_match('/^%([^%\s]+)%$/D', $value, $match)) {
                 // we do this to deal with non string values (Boolean, integer, ...)
                 // the preg_replace_callback converts them to strings
                 return $this->dumpParameter($match[1]);
@@ -2017,7 +2041,7 @@ class PhpDumper extends Dumper
 
             $replaceParameters = fn ($match) => "'.".$this->dumpParameter($match[2]).".'";
 
-            return str_replace('%%', '%', preg_replace_callback('/(?<!%)(%)([^%]+)\1/', $replaceParameters, $this->export($value)));
+            return str_replace('%%', '%', preg_replace_callback('/(?<!%)(%)([^%\s\']+)\1/', $replaceParameters, $this->export($value)));
         } elseif ($value instanceof \UnitEnum) {
             return \sprintf('\%s::%s', $value::class, $value->name);
         } elseif ($value instanceof AbstractArgument) {
